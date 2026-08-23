@@ -83,6 +83,24 @@ void common_hal_epaperdisplay_epaperdisplay_construct(epaperdisplay_epaperdispla
     self->refresh_sequence = args->refresh_sequence;
     self->refresh_sequence_len = args->refresh_sequence_len;
 
+    // Fast update support
+    self->fast_mode = args->fast_mode;
+    self->fast_start_sequence = args->fast_start_sequence;
+    self->fast_start_sequence_len = args->fast_start_sequence_len;
+    self->fast_milliseconds_per_frame = args->fast_seconds_per_frame * 1000;
+    self->last_fast_refresh = 0;
+    if (args->fast_mode) {
+        self->frame_buffer_size = (args->ram_width * args->ram_height) / 8;
+        // Use m_malloc_without_collect to avoid triggering a GC cycle during
+        // construction while start/stop/refresh buffer pointers are still only
+        // on the C stack. GC tracking is handled via collect_ptrs().
+        self->previous_frame_buffer = m_malloc_without_collect(self->frame_buffer_size);
+        memset(self->previous_frame_buffer, 0, self->frame_buffer_size);
+    } else {
+        self->frame_buffer_size = 0;
+        self->previous_frame_buffer = NULL;
+    }
+
     self->busy.base.type = &mp_type_NoneType;
     self->two_byte_sequence_length = args->two_byte_sequence_length;
     if (args->busy_pin != NULL) {
@@ -303,6 +321,9 @@ static bool epaperdisplay_epaperdisplay_refresh_area(epaperdisplay_epaperdisplay
     if (self->write_color_ram_command != NO_COMMAND) {
         passes = 2;
     }
+    // Track byte offset into previous_frame_buffer for fast-mode capture during pass 0.
+    // Only used when fast_mode=true; zero overhead otherwise.
+    uint32_t pb_offset = 0;
     for (uint8_t pass = 0; pass < passes; pass++) {
         uint16_t remaining_rows = displayio_area_height(&clipped);
 
@@ -372,6 +393,15 @@ static bool epaperdisplay_epaperdisplay_refresh_area(epaperdisplay_epaperdisplay
             self->bus.send(self->bus.bus, DISPLAY_DATA, self->chip_select, (uint8_t *)buffer, subrectangle_size_bytes);
             displayio_display_bus_end_transaction(&self->bus);
 
+            // When fast_mode is enabled, capture pass-0 (new frame) bytes into
+            // previous_frame_buffer. On the next fast_refresh() this becomes DTM1
+            // (the OLD frame = what is currently on screen).
+            if (pass == 0 && self->fast_mode && self->previous_frame_buffer != NULL) {
+                memcpy(self->previous_frame_buffer + pb_offset,
+                    (uint8_t *)buffer, subrectangle_size_bytes);
+                pb_offset += subrectangle_size_bytes;
+            }
+
             // Run background tasks so they can run during an explicit refresh.
             // Auto-refresh won't run background tasks here because it is a background task itself.
             RUN_BACKGROUND_TASKS;
@@ -380,6 +410,14 @@ static bool epaperdisplay_epaperdisplay_refresh_area(epaperdisplay_epaperdisplay
             #if CIRCUITPY_TINYUSB
             usb_background();
             #endif
+        }
+        // Belt-and-suspenders: if the rendered area was smaller than frame_buffer_size,
+        // zero-fill the tail so no stale bytes remain as old-frame content.
+        if (pass == 0 && self->fast_mode && self->previous_frame_buffer != NULL) {
+            if (pb_offset < self->frame_buffer_size) {
+                memset(self->previous_frame_buffer + pb_offset, 0,
+                    self->frame_buffer_size - pb_offset);
+            }
         }
     }
 
@@ -509,12 +547,288 @@ void epaperdisplay_epaperdisplay_reset(epaperdisplay_epaperdisplay_obj_t *self) 
     self->core.full_refresh = true;
 }
 
+// ---------------------------------------------------------------------------
+// Fast update (partial refresh)
+//
+// Sends DTM1 (old frame, from previous_frame_buffer) and DTM2 (new frame,
+// rendered inline from the current displayio group) to the COG, then triggers
+// the fast refresh waveform.
+//
+// Key design note: full_area MUST use self->core.area.x2/y2 (the post-rotation
+// coordinate space set by displayio_display_core_set_rotation), NOT
+// core.width/core.height. For rotation=270 with a 264x176 display,
+// core.area = {0,0,176,264} while core.width=264, core.height=176. Using
+// core.width/height clips the rendering to only 176x176 (66% of frame).
+// ---------------------------------------------------------------------------
+static bool epaperdisplay_epaperdisplay_fast_refresh_area(
+    epaperdisplay_epaperdisplay_obj_t *self, const displayio_area_t *area) {
+
+    uint16_t buffer_size = 128; // uint32_ts
+    displayio_area_t clipped;
+    if (!displayio_display_core_clip_area(&self->core, area, &clipped)) {
+        return true;
+    }
+
+    uint16_t rows_per_buffer = displayio_area_height(&clipped);
+    uint8_t pixels_per_word = (sizeof(uint32_t) * 8) / self->core.colorspace.depth;
+    uint16_t pixels_per_buffer = displayio_area_size(&clipped);
+    uint16_t subrectangles = 1;
+
+    if (displayio_area_size(&clipped) > buffer_size * pixels_per_word) {
+        rows_per_buffer = buffer_size * pixels_per_word / displayio_area_width(&clipped);
+        if (rows_per_buffer == 0) {
+            rows_per_buffer = 1;
+        }
+        subrectangles = displayio_area_height(&clipped) / rows_per_buffer;
+        if (displayio_area_height(&clipped) % rows_per_buffer != 0) {
+            subrectangles++;
+        }
+        pixels_per_buffer = rows_per_buffer * displayio_area_width(&clipped);
+        buffer_size = pixels_per_buffer / pixels_per_word;
+        if (pixels_per_buffer % pixels_per_word) {
+            buffer_size += 1;
+        }
+    }
+
+    uint32_t buffer[buffer_size];
+    volatile uint32_t mask_length = (pixels_per_buffer / 32) + 1;
+    uint32_t mask[mask_length];
+
+    // CDI: modify before loading image data (required for KS-0C s_flag50 path).
+    static const uint8_t cdi_before_data[] = {0x50, 0x01, 0x27};
+    send_command_sequence(self, false, cdi_before_data, sizeof(cdi_before_data));
+    if (mp_hal_is_interrupted()) {
+        return false;
+    }
+
+    // DTM1 (0x10) = OLD frame — sent from previous_frame_buffer in subrectangle-
+    // sized chunks. Chunk size = rows_per_buffer rows × row-width bytes, which
+    // is naturally row-aligned because full_area uses core.area (correct coord space).
+    uint8_t dtm1_cmd = (uint8_t)self->write_black_ram_command;
+    uint16_t chunk_size = (uint16_t)(rows_per_buffer *
+        (uint32_t)displayio_area_width(&clipped) /
+        (8 / self->core.colorspace.depth));
+    if (chunk_size == 0) { chunk_size = 1; }
+    while (!displayio_display_bus_begin_transaction(&self->bus) && !mp_hal_is_interrupted()) {
+        RUN_BACKGROUND_TASKS;
+    }
+    self->bus.send(self->bus.bus, DISPLAY_COMMAND, self->chip_select, &dtm1_cmd, 1);
+    displayio_display_bus_end_transaction(&self->bus);
+    {
+        uint16_t remaining = self->frame_buffer_size;
+        uint32_t offset = 0;
+        while (remaining > 0 && !mp_hal_is_interrupted()) {
+            uint16_t send_size = (remaining > chunk_size) ? chunk_size : remaining;
+            if (!displayio_display_bus_begin_transaction(&self->bus)) {
+                return false;
+            }
+            self->bus.send(self->bus.bus, DISPLAY_DATA, self->chip_select,
+                self->previous_frame_buffer + offset, send_size);
+            displayio_display_bus_end_transaction(&self->bus);
+            offset    += send_size;
+            remaining -= send_size;
+        }
+    }
+    if (mp_hal_is_interrupted()) {
+        return false;
+    }
+
+    // DTM2 (0x13) = NEW frame — rendered inline, sent, and captured into
+    // previous_frame_buffer for the next fast_refresh() DTM1.
+    uint8_t dtm2_cmd = (uint8_t)self->write_color_ram_command;
+    while (!displayio_display_bus_begin_transaction(&self->bus) && !mp_hal_is_interrupted()) {
+        RUN_BACKGROUND_TASKS;
+    }
+    self->bus.send(self->bus.bus, DISPLAY_COMMAND, self->chip_select, &dtm2_cmd, 1);
+    displayio_display_bus_end_transaction(&self->bus);
+
+    uint16_t remaining_rows = displayio_area_height(&clipped);
+    uint32_t pb_offset = 0;
+
+    for (uint16_t j = 0; j < subrectangles; j++) {
+        displayio_area_t subrectangle = {
+            .x1 = clipped.x1,
+            .y1 = clipped.y1 + rows_per_buffer * j,
+            .x2 = clipped.x2,
+            .y2 = clipped.y1 + rows_per_buffer * (j + 1)
+        };
+        if (remaining_rows < rows_per_buffer) {
+            subrectangle.y2 = subrectangle.y1 + remaining_rows;
+        }
+        remaining_rows -= rows_per_buffer;
+
+        uint16_t sub_bytes =
+            displayio_area_size(&subrectangle) / (8 / self->core.colorspace.depth);
+
+        memset(mask,   0, mask_length * sizeof(mask[0]));
+        memset(buffer, 0, buffer_size * sizeof(buffer[0]));
+
+        self->core.colorspace.grayscale = true;
+        self->core.colorspace.grayscale_bit = 7;
+        displayio_display_core_fill_area(&self->core, &subrectangle, mask, buffer);
+
+        if (self->black_bits_inverted) {
+            for (uint16_t k = 0; k < buffer_size; k++) {
+                buffer[k] = ~buffer[k];
+            }
+        }
+
+        if (!displayio_display_bus_begin_transaction(&self->bus)) {
+            return false;
+        }
+        self->bus.send(self->bus.bus, DISPLAY_DATA, self->chip_select,
+            (uint8_t *)buffer, sub_bytes);
+        displayio_display_bus_end_transaction(&self->bus);
+
+        memcpy(self->previous_frame_buffer + pb_offset, (uint8_t *)buffer, sub_bytes);
+        pb_offset += sub_bytes;
+
+        RUN_BACKGROUND_TASKS;
+        #if CIRCUITPY_TINYUSB
+        usb_background();
+        #endif
+        if (mp_hal_is_interrupted()) {
+            return false;
+        }
+    }
+
+    if (pb_offset < self->frame_buffer_size) {
+        memset(self->previous_frame_buffer + pb_offset, 0,
+            self->frame_buffer_size - pb_offset);
+    }
+
+    // CDI: restore after data loading.
+    static const uint8_t cdi_after_data[] = {0x50, 0x01, 0x07};
+    send_command_sequence(self, false, cdi_after_data, sizeof(cdi_after_data));
+
+    return true;
+}
+
+// Performs a fast (partial) refresh:
+//   1. Sends the fast start sequence (no hardware reset, no soft reset).
+//   2. Sends previous_frame_buffer as DTM1 (what is currently on screen).
+//   3. Renders the current displayio state, sends it as DTM2, and captures
+//      it into previous_frame_buffer for the next call.
+//   4. Triggers the display refresh sequence.
+//
+// Rate-limited by fast_milliseconds_per_frame against last_fast_refresh, which
+// is a separate timestamp from core.last_refresh. This means:
+//   - A prior normal refresh() does NOT block fast_refresh() (different clocks).
+//   - A prior fast_refresh() DOES block the next fast_refresh() until
+//     fast_milliseconds_per_frame has elapsed.
+//   - After any refresh (normal or fast), core.last_refresh is updated, so
+//     normal refresh() remains gated by its full seconds_per_frame window.
+bool common_hal_epaperdisplay_epaperdisplay_fast_refresh(
+    epaperdisplay_epaperdisplay_obj_t *self) {
+
+    if (!self->fast_mode || self->previous_frame_buffer == NULL) {
+        mp_raise_RuntimeError(MP_ERROR_TEXT("fast_mode not enabled at construction"));
+        return false;
+    }
+
+    // Mirror the current_group guard from normal refresh().
+    if (self->core.current_group == NULL) {
+        return true;
+    }
+
+    // If a prior refresh is still in progress, check whether it has finished.
+    if (self->refreshing && self->busy.base.type == &digitalio_digitalinout_type) {
+        if (common_hal_digitalio_digitalinout_get_value(&self->busy) != self->busy_state) {
+            supervisor_disable_tick();
+            self->refreshing = false;
+            send_command_sequence(self, false, self->stop_sequence, self->stop_sequence_len);
+        } else {
+            return false; // still busy
+        }
+    }
+
+    // Rate-limit using last_fast_refresh, NOT core.last_refresh.
+    // Using core.last_refresh here would block fast_refresh() for seconds_per_frame
+    // (40 s) after any normal refresh() call.
+    if (self->last_fast_refresh != 0) {
+        uint32_t elapsed = (uint32_t)(supervisor_ticks_ms64() - self->last_fast_refresh);
+        if (elapsed < self->fast_milliseconds_per_frame) {
+            return false;
+        }
+    }
+
+    if (!displayio_display_bus_is_free(&self->bus)) {
+        return false;
+    }
+    // Sets refresh_in_progress=true and updates core.last_refresh (which governs
+    // normal refresh() rate limiting — intentional, you should not normal-refresh
+    // immediately after a fast one either).
+    if (!displayio_display_core_start_refresh(&self->core)) {
+        return false;
+    }
+
+    // IMPORTANT: bus_reset() IS required before fast update.
+    // Confirmed by Pervasive_Wide_Small.cpp: updateFast() calls COG_reset() (hardware reset)
+    // before COG_initial(UPDATE_FAST), identical to the normal update path.
+    // We cannot call epaperdisplay_epaperdisplay_start_refresh() here because that
+    // function sends self->start_sequence; instead we inline the reset + fast sequence.
+    self->bus.bus_reset(self->bus.bus);
+    common_hal_time_delay_ms(self->start_up_time_ms);
+    send_command_sequence(self, true, self->fast_start_sequence, self->fast_start_sequence_len);
+    if (mp_hal_is_interrupted()) {
+        return false;
+    }
+
+    // DTM1: send previous frame (what is currently visible on screen)
+    uint8_t dtm1_cmd = (uint8_t)self->write_black_ram_command;
+    while (!displayio_display_bus_begin_transaction(&self->bus) && !mp_hal_is_interrupted()) {
+        RUN_BACKGROUND_TASKS;
+    }
+    self->bus.send(self->bus.bus, DISPLAY_COMMAND, self->chip_select, &dtm1_cmd, 1);
+    self->bus.send(self->bus.bus, DISPLAY_DATA,    self->chip_select,
+        self->previous_frame_buffer, self->frame_buffer_size);
+    displayio_display_bus_end_transaction(&self->bus);
+    if (mp_hal_is_interrupted()) {
+        return false;
+    }
+
+    // DTM2: render new frame, send to display, capture into previous_frame_buffer
+    // Use core.area (the post-rotation coordinate space) as the full area.
+    // core.area is set by displayio_display_core_set_rotation() and correctly
+    // reflects the usable coordinate range after rotation. For rotation=270
+    // with a 264x176 logical display, core.area = {0,0,176,264} — NOT
+    // {0,0,264,176}. Using core.width/core.height directly clips to only
+    // 176x176 (66% of the frame), which is the root cause of the 30%
+    // partial-update bug. Normal refresh() passes &self->core.area for
+    // exactly this reason.
+    displayio_area_t full_area = {0, 0, self->core.area.x2, self->core.area.y2};
+    if (!epaperdisplay_epaperdisplay_fast_refresh_area(self, &full_area)) {
+        return false;
+    }
+    if (mp_hal_is_interrupted()) {
+        return false;
+    }
+
+    // Trigger the display update.
+    // Same refresh sequence as normal update (0x04 power-on DC/DC + 0x12 display refresh)
+    // confirmed by Pervasive_Wide_Small.cpp COG_update() default path.
+    send_command_sequence(self, false, self->refresh_sequence, self->refresh_sequence_len);
+
+    supervisor_enable_tick();
+    self->refreshing = true;
+    self->last_fast_refresh = supervisor_ticks_ms64();
+    displayio_display_core_finish_refresh(&self->core);
+
+    return true;
+}
+
+// ---------------------------------------------------------------------------
+
 void epaperdisplay_epaperdisplay_collect_ptrs(epaperdisplay_epaperdisplay_obj_t *self) {
     displayio_display_core_collect_ptrs(&self->core);
     displayio_display_bus_collect_ptrs(&self->bus);
     gc_collect_ptr((void *)self->start_sequence);
     gc_collect_ptr((void *)self->stop_sequence);
     gc_collect_ptr((void *)self->refresh_sequence);
+    if (self->fast_mode) {
+        gc_collect_ptr((void *)self->previous_frame_buffer);
+        gc_collect_ptr((void *)self->fast_start_sequence);
+    }
 }
 
 size_t maybe_refresh_epaperdisplay(void) {

@@ -38,6 +38,17 @@ typedef struct {
     bool acep;
     bool two_byte_sequence_length;
     display_chip_select_behavior_t chip_select;
+    // Fast update (partial refresh) support.
+    // When fast_mode=true, previous_frame_buffer holds the last frame sent to
+    // the display so it can be sent as DTM1 on the next fast_refresh() call.
+    // Allocated with m_malloc_without_collect; tracked by collect_ptrs().
+    bool fast_mode;
+    uint8_t *previous_frame_buffer;       // NULL when fast_mode=false
+    uint16_t frame_buffer_size;           // ram_width * ram_height / 8
+    const uint8_t *fast_start_sequence;   // init sequence with CDI 0x50 0x07, no soft reset
+    uint16_t fast_start_sequence_len;
+    uint32_t fast_milliseconds_per_frame; // rate-limit for fast_refresh() calls
+    uint64_t last_fast_refresh;           // separate from core.last_refresh — see fast_refresh()
 } epaperdisplay_epaperdisplay_obj_t;
 
 void epaperdisplay_epaperdisplay_change_refresh_mode_parameters(epaperdisplay_epaperdisplay_obj_t *self,

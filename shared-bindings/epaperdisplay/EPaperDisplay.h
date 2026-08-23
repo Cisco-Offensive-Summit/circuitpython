@@ -51,6 +51,11 @@ typedef struct {
     bool spectra6;
     bool two_byte_sequence_length;
     bool address_little_endian;
+    // Fast update support
+    bool fast_mode;
+    const uint8_t *fast_start_sequence;
+    uint16_t fast_start_sequence_len;
+    mp_float_t fast_seconds_per_frame;
 } epaperdisplay_construct_args_t;
 
 #define EPAPERDISPLAY_CONSTRUCT_ARGS_DEFAULTS { \
@@ -88,7 +93,11 @@ typedef struct {
         .acep = false, \
         .spectra6 = false, \
         .two_byte_sequence_length = false, \
-        .address_little_endian = false \
+        .address_little_endian = false, \
+        .fast_mode = false, \
+        .fast_start_sequence = NULL, \
+        .fast_start_sequence_len = 0, \
+        .fast_seconds_per_frame = 0.5 \
 }
 
 void common_hal_epaperdisplay_epaperdisplay_construct(epaperdisplay_epaperdisplay_obj_t *self,
@@ -109,3 +118,4 @@ uint16_t common_hal_epaperdisplay_epaperdisplay_get_rotation(epaperdisplay_epape
 void common_hal_epaperdisplay_epaperdisplay_set_rotation(epaperdisplay_epaperdisplay_obj_t *self, int rotation);
 
 mp_obj_t common_hal_epaperdisplay_epaperdisplay_get_bus(epaperdisplay_epaperdisplay_obj_t *self);
+bool common_hal_epaperdisplay_epaperdisplay_fast_refresh(epaperdisplay_epaperdisplay_obj_t *self);

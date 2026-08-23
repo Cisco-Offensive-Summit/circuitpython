@@ -122,7 +122,8 @@ static mp_obj_t epaperdisplay_epaperdisplay_make_new(const mp_obj_type_t *type, 
            ARG_write_color_ram_command, ARG_color_bits_inverted, ARG_highlight_color, ARG_highlight_color2,
            ARG_refresh_display_command,  ARG_refresh_time, ARG_busy_pin, ARG_busy_state,
            ARG_seconds_per_frame, ARG_always_toggle_chip_select, ARG_grayscale, ARG_advanced_color_epaper, ARG_spectra6,
-           ARG_two_byte_sequence_length, ARG_start_up_time, ARG_address_little_endian };
+           ARG_two_byte_sequence_length, ARG_start_up_time, ARG_address_little_endian,
+           ARG_fast_mode, ARG_fast_start_sequence, ARG_fast_seconds_per_frame };
     static const mp_arg_t allowed_args[] = {
         { MP_QSTR_display_bus, MP_ARG_REQUIRED | MP_ARG_OBJ },
         { MP_QSTR_start_sequence, MP_ARG_REQUIRED | MP_ARG_OBJ },
@@ -156,6 +157,18 @@ static mp_obj_t epaperdisplay_epaperdisplay_make_new(const mp_obj_type_t *type, 
         { MP_QSTR_two_byte_sequence_length, MP_ARG_BOOL | MP_ARG_KW_ONLY, {.u_bool = false} },
         { MP_QSTR_start_up_time, MP_ARG_OBJ | MP_ARG_KW_ONLY, {.u_obj = MP_OBJ_NEW_SMALL_INT(0)} },
         { MP_QSTR_address_little_endian, MP_ARG_BOOL | MP_ARG_KW_ONLY, {.u_bool = false} },
+        // Fast update support
+        // fast_mode: when True, allocates a previous-frame buffer and exposes fast_refresh().
+        //   The display must also have write_color_ram_command set (used for DTM2).
+        // fast_start_sequence: byte-packed init sequence for fast update. Must NOT include the
+        //   soft reset command (0x00 0x0E) present in the normal start_sequence, and MUST
+        //   include the CDI fast-update command (0x50 0x07 for the KS-0C). Required when
+        //   fast_mode=True.
+        // fast_seconds_per_frame: minimum seconds between fast_refresh() calls. Independent
+        //   of seconds_per_frame, which governs normal refresh() rate limiting.
+        { MP_QSTR_fast_mode,              MP_ARG_BOOL | MP_ARG_KW_ONLY, {.u_bool = false} },
+        { MP_QSTR_fast_start_sequence,    MP_ARG_OBJ  | MP_ARG_KW_ONLY, {.u_obj = mp_const_none} },
+        { MP_QSTR_fast_seconds_per_frame, MP_ARG_OBJ  | MP_ARG_KW_ONLY, {.u_obj = MP_OBJ_NULL} },
     };
     mp_arg_val_t args[MP_ARRAY_SIZE(allowed_args)];
     mp_arg_parse_all_kw_array(n_args, n_kw, all_args, MP_ARRAY_SIZE(allowed_args), allowed_args, args);
@@ -188,6 +201,22 @@ static mp_obj_t epaperdisplay_epaperdisplay_make_new(const mp_obj_type_t *type, 
     if (args[ARG_write_color_ram_command].u_obj != mp_const_none) {
         write_color_ram_command = mp_obj_get_int(args[ARG_write_color_ram_command].u_obj);
     }
+
+    // Validate fast_mode dependencies before allocating anything
+    bool fast_mode = args[ARG_fast_mode].u_bool;
+    mp_buffer_info_t fast_start_bufinfo = {.buf = NULL, .len = 0};
+    if (fast_mode) {
+        if (args[ARG_fast_start_sequence].u_obj == mp_const_none) {
+            mp_raise_ValueError(MP_ERROR_TEXT("fast_start_sequence required when fast_mode=True"));
+        }
+        if (write_color_ram_command == NO_COMMAND) {
+            mp_raise_ValueError(MP_ERROR_TEXT("write_color_ram_command required when fast_mode=True"));
+        }
+        mp_get_buffer_raise(args[ARG_fast_start_sequence].u_obj, &fast_start_bufinfo, MP_BUFFER_READ);
+    }
+    mp_float_t fast_seconds_per_frame = (args[ARG_fast_seconds_per_frame].u_obj == MP_OBJ_NULL)
+        ? 0.5f
+        : mp_obj_get_float(args[ARG_fast_seconds_per_frame].u_obj);
 
     bool two_byte_sequence_length = args[ARG_two_byte_sequence_length].u_bool;
 
@@ -247,6 +276,10 @@ static mp_obj_t epaperdisplay_epaperdisplay_make_new(const mp_obj_type_t *type, 
     construct_args.spectra6 = args[ARG_spectra6].u_bool;
     construct_args.two_byte_sequence_length = two_byte_sequence_length;
     construct_args.address_little_endian = args[ARG_address_little_endian].u_bool;
+    construct_args.fast_mode = fast_mode;
+    construct_args.fast_start_sequence = fast_start_bufinfo.buf;
+    construct_args.fast_start_sequence_len = fast_start_bufinfo.len;
+    construct_args.fast_seconds_per_frame = fast_seconds_per_frame;
     common_hal_epaperdisplay_epaperdisplay_construct(self, &construct_args);
 
     return self;
@@ -307,6 +340,30 @@ static mp_obj_t epaperdisplay_epaperdisplay_obj_refresh(mp_obj_t self_in) {
     return mp_const_none;
 }
 MP_DEFINE_CONST_FUN_OBJ_1(epaperdisplay_epaperdisplay_refresh_obj, epaperdisplay_epaperdisplay_obj_refresh);
+
+//|     def fast_refresh(self) -> None:
+//|         """Performs a fast (partial) refresh using the previous-frame buffer as DTM1
+//|         and the current displayio state as DTM2. Significantly faster than refresh()
+//|         on displays that support it (e.g. Pervasive Displays KS-0C).
+//|
+//|         Raises ``RuntimeError`` if ``fast_mode`` was not enabled at construction time,
+//|         or if called too soon (governed by ``fast_seconds_per_frame``).
+//|
+//|         **Important:** call ``refresh()`` at least once after power-on or a full scene
+//|         change before calling ``fast_refresh()``. The first normal refresh primes the
+//|         previous-frame buffer so that DTM1 correctly reflects what is on screen."""
+//|         ...
+//|
+static mp_obj_t epaperdisplay_epaperdisplay_obj_fast_refresh(mp_obj_t self_in) {
+    epaperdisplay_epaperdisplay_obj_t *self = native_display(self_in);
+    bool ok = common_hal_epaperdisplay_epaperdisplay_fast_refresh(self);
+    if (!ok) {
+        mp_raise_RuntimeError(MP_ERROR_TEXT("Refresh too soon"));
+    }
+    return mp_const_none;
+}
+MP_DEFINE_CONST_FUN_OBJ_1(epaperdisplay_epaperdisplay_fast_refresh_obj,
+    epaperdisplay_epaperdisplay_obj_fast_refresh);
 
 //|     time_to_refresh: float
 //|     """Time, in fractional seconds, until the ePaper display can be refreshed."""
@@ -422,6 +479,7 @@ static const mp_rom_map_elem_t epaperdisplay_epaperdisplay_locals_dict_table[] =
     { MP_ROM_QSTR(MP_QSTR_show), MP_ROM_PTR(&epaperdisplay_epaperdisplay_show_obj) },
     { MP_ROM_QSTR(MP_QSTR_update_refresh_mode), MP_ROM_PTR(&epaperdisplay_epaperdisplay_update_refresh_mode_obj) },
     { MP_ROM_QSTR(MP_QSTR_refresh), MP_ROM_PTR(&epaperdisplay_epaperdisplay_refresh_obj) },
+    { MP_ROM_QSTR(MP_QSTR_fast_refresh), MP_ROM_PTR(&epaperdisplay_epaperdisplay_fast_refresh_obj) },
 
     { MP_ROM_QSTR(MP_QSTR_width), MP_ROM_PTR(&epaperdisplay_epaperdisplay_width_obj) },
     { MP_ROM_QSTR(MP_QSTR_height), MP_ROM_PTR(&epaperdisplay_epaperdisplay_height_obj) },
